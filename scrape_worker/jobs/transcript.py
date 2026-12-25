@@ -858,6 +858,21 @@ def _post_derived_intelligence(
         acquire = url[: -len("/v1/workers/intelligence")] + "/v1/workers/gemini/acquire"
         settle = url[: -len("/v1/workers/intelligence")] + "/v1/workers/gemini/settle"
     bind_command(acquire_url=acquire, settle_url=settle, token=token, worker_id=worker_id)
+    from llm_circuit import bind_command as bind_circuit
+
+    circuit_base = ""
+    if url.endswith("/v1/workers/intelligence"):
+        circuit_base = url[: -len("/v1/workers/intelligence")]
+    bind_circuit(
+        allow_url=str(payload.get("llm_circuit_allow_url") or "").strip()
+        or (f"{circuit_base}/v1/workers/llm/circuit/allow" if circuit_base else ""),
+        trip_url=str(payload.get("llm_circuit_trip_url") or "").strip()
+        or (f"{circuit_base}/v1/workers/llm/circuit/trip" if circuit_base else ""),
+        recover_url=str(payload.get("llm_circuit_recover_url") or "").strip()
+        or (f"{circuit_base}/v1/workers/llm/circuit/recover" if circuit_base else ""),
+        token=token,
+        worker_id=worker_id,
+    )
     if not passages_only:
         try:
             post_intelligence(

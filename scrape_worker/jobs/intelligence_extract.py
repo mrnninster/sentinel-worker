@@ -730,6 +730,22 @@ def describe_provider_error(exc: BaseException) -> dict[str, str]:
     }
 
 
+def _is_http_429(exc: BaseException) -> bool:
+    if type(exc).__name__ == "GeminiLimitError":
+        return False
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    try:
+        if int(status) == 429:
+            return True
+    except (TypeError, ValueError):
+        pass
+    text = str(exc).lower()
+    return "429" in text or "resource_exhausted" in text
+
+
 def _is_failover_error(exc: BaseException) -> bool:
     if isinstance(exc, TimeoutError):
         return True
@@ -1278,6 +1294,54 @@ def extract_intelligence(
             provider = str(cfg.get("provider") or "openai")
             model_name = str(cfg.get("model") or "").strip()
             role = str(cfg.get("role") or ("primary" if index == 0 else "secondary"))
+            from llm_circuit import allow as circuit_allow
+
+            circuit = circuit_allow(
+                provider=provider,
+                model=model_name,
+                api_key=str(cfg.get("api_key") or ""),
+            )
+            if not circuit.get("allowed"):
+                has_next = index + 1 < len(configs)
+                reason = str(circuit.get("reason") or "Provider skipped after HTTP 429.")
+                llm_tried.append(
+                    {
+                        "role": role,
+                        "provider": provider,
+                        "model": model_name,
+                        "position": index + 1,
+                        "ok": False,
+                        "called": False,
+                        "error": reason,
+                        "error_code": "429",
+                        "error_message": reason,
+                        "status_code": "429",
+                        "status_message": reason,
+                        "failover": "occurred" if has_next else "skipped",
+                        "failover_reason": (
+                            "The next configured provider was tried."
+                            if has_next
+                            else "No further provider is configured."
+                        ),
+                    }
+                )
+                last_exc = RuntimeError(reason)
+                log.warning(
+                    "intelligence llm skipped %s/%s model=%s: %s",
+                    role,
+                    provider,
+                    model_name,
+                    reason,
+                )
+                if has_next:
+                    continue
+                err = RuntimeError(
+                    "Both providers are cooling down after HTTP 429."
+                    if len(configs) > 1
+                    else reason
+                )
+                setattr(err, "llm_tried", llm_tried)
+                raise err
             if provider == "anthropic":
                 last_exc = RuntimeError(
                     "Anthropic is not supported on the worker OpenAI-compatible client; "
@@ -1350,6 +1414,13 @@ def extract_intelligence(
                 used_cfg = cfg
                 input_tokens = s_in + e_in
                 output_tokens = s_out + e_out
+                from llm_circuit import recover as circuit_recover
+
+                circuit_recover(
+                    provider=provider,
+                    model=model_name,
+                    api_key=str(cfg.get("api_key") or ""),
+                )
                 llm_tried.append(
                     {
                         "role": role,
@@ -1371,6 +1442,14 @@ def extract_intelligence(
             except Exception as exc:
                 last_exc = exc
                 described = describe_provider_error(exc)
+                if _is_http_429(exc):
+                    from llm_circuit import trip as circuit_trip
+
+                    circuit_trip(
+                        provider=provider,
+                        model=model_name,
+                        api_key=str(cfg.get("api_key") or ""),
+                    )
                 has_next = index + 1 < len(configs)
                 can_failover = has_next and _is_failover_error(exc)
                 if can_failover:
